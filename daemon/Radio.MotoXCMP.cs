@@ -14,6 +14,7 @@ using xcmp.connection;
 using System.ComponentModel.DataAnnotations;
 using System.Collections.Concurrent;
 using System.Drawing;
+using MathNet.Numerics;
 
 namespace moto_xcmp
 {
@@ -62,8 +63,17 @@ namespace moto_xcmp
         /// <summary>
         /// Trackers for the radio's current zone/channel numbers to detect channel changes
         /// </summary>
-        private UInt16 zoneNumber;
-        private UInt16 chanNumber;
+        private UInt16 zoneNumber = 0xFFFF;
+        private UInt16 chanNumber = 0xFFFF;
+        /// <summary>
+        /// Variable that tracks if a status update is required so we don't constantly spam the console
+        /// </summary>
+        private bool statusUpdated = false;
+        /// <summary>
+        /// Cancellation token for any task threads we start
+        /// </summary>
+        private CancellationTokenSource ts;
+        private CancellationToken ct;
 
         /// <summary>
         /// Initialize a new XCMP radio connection
@@ -93,6 +103,9 @@ namespace moto_xcmp
             xcmp = new XCMP(xcmpConn);
             // Bind receive event
             xcmp.OnReceive += onMessage;
+            // Setup cancellation token
+            ts = new CancellationTokenSource();
+            ct = ts.Token;
         }
 
         /// <summary>
@@ -105,10 +118,11 @@ namespace moto_xcmp
             base.Start(reset);
             xcmp.Connect().GetAwaiter().GetResult();
             Log.Debug("XCMP runtime started");
-            // Get initial displays
-            xcmp.QueryDisplayText(DisplayRegion.PRIMARY).GetAwaiter().GetResult(); // Channel
-            xcmp.QueryDisplayText(DisplayRegion.SECONDARY).GetAwaiter().GetResult(); // Zone
-            xcmp.QueryDisplayText(DisplayRegion.TERTIARY).GetAwaiter().GetResult(); // Softkeys
+            Status.State = RadioState.Idle;
+            // Start status listener
+            Task.Run(() => { statusListener(ct); }, ct);
+            // Get initial zone/channel
+            xcmp.QueryCurrentZoneChannel().GetAwaiter().GetResult();
         }
 
         /// <summary>
@@ -117,6 +131,8 @@ namespace moto_xcmp
         public override void Stop()
         {
             Log.Information($"Stopping XCMP radio...");
+            // Stop status listener
+            ts.Cancel();
             // Stop base radio
             base.Stop();
             // Dekey if transmitting
@@ -128,8 +144,6 @@ namespace moto_xcmp
 
         private void onMessage(object sender, XCMP.XcmpMessage msg)
         {
-            // Flag that we need to update radio status
-            bool updated = false;
             // Handle different XCMP messages
             switch (msg.Opcode)
             {
@@ -137,69 +151,130 @@ namespace moto_xcmp
                 case Opcode.CHZNSEL:
                     // Decode
                     XCMP.ChanZoneSelectMsg chznsel = new XCMP.ChanZoneSelectMsg(msg);
-                    // Upon receipt of a zone/channel broadcast, we query for the updated zone/channel text
-                    if (chznsel.MsgType == MsgType.BROADCAST)
+                    // Store retrieved zone/channel here
+                    UInt16 newZone = 0;
+                    UInt16 newChan = 0;
+                    // We can obtain the new selected zone/channel from a broadcast or a ZONE_CHAN_QUERY response
+                    if ((chznsel.MsgType == MsgType.BROADCAST) ||
+                        (chznsel.MsgType == MsgType.RESPONSE && chznsel.Result == Result.SUCCESS && chznsel.Function == ChanZoneSelFunction.QUERY_ZONE_CHAN))
                     {
-                        if (chznsel.ZoneNumber != zoneNumber)
+                        newZone = chznsel.ZoneNumber;
+                        newChan = chznsel.ChanNumber;
+                    }
+                    // Check if we need to update either (values of 0 in the message mean they should be ignored)
+                    if (newZone > 0 && newZone != zoneNumber)
+                    {
+                        zoneNumber = newZone;
+                        Log.Verbose("Got new zone number {num} from radio, querying for new display text", zoneNumber);
+                        _ = xcmp.QueryZoneAlias(zoneNumber);
+                    }
+                    if (newChan > 0 && newChan != chanNumber)
+                    {
+                        chanNumber = newChan;
+                        Log.Verbose("Got new channel number {num} from radio, querying for new display text", chanNumber);
+                        _ = xcmp.QueryChannelAlias(zoneNumber, chanNumber);
+                    }
+                    break;
+                // Response to a codeplug read (used for getting channel parameters)
+                case Opcode.CODEPLUG_READ:
+                    // Decode manually because these messages get messy quick (TODO: include better parsing in XCMPSharp)
+                    if (msg.Result == Result.SUCCESS)
+                    {
+                        // Get first block ID
+                        UInt16 blockId1 = BitConverter.ToUInt16(msg.Data.Take(2).Reverse().ToArray());
+                        // Switch on the first block index
+                        switch (blockId1)
                         {
-                            zoneNumber = chznsel.ZoneNumber;
-                            Log.Verbose("Got new zone number {num} from radio, querying for new display text", zoneNumber);
-                            xcmp.QueryDisplayText(DisplayRegion.SECONDARY).GetAwaiter().GetResult(); // Zone
-                        }
-                        if (chznsel.ChanNumber != chanNumber)
-                        {
-                            chanNumber = chznsel.ChanNumber;
-                            Log.Verbose("Got new channel number {num} from radio, querying for new display text", chanNumber);
-                            xcmp.QueryDisplayText(DisplayRegion.PRIMARY).GetAwaiter().GetResult(); // Channel
+                            case (UInt16)XCMP.CodeplugBlockIndex.ZONE_NUMBER:
+                                // Get Zone Number
+                                UInt16 z = BitConverter.ToUInt16(msg.Data.Skip(2).Take(2).Reverse().ToArray());
+                                // Ignore if it's not the current zone
+                                if (z != zoneNumber)
+                                {
+                                    Log.Warning("Got CODEPLUG_READ for zone index {idx} different from current zone {z}!", z, zoneNumber);
+                                    return;
+                                }
+                                // See if this is a message for a channel in the zone
+                                UInt16 blockId2 = BitConverter.ToUInt16(msg.Data.Skip(4).Take(2).Reverse().ToArray());
+                                if (blockId2 == (UInt16)XCMP.CodeplugBlockIndex.CHANNEL_NUMBER)
+                                {
+                                    // Check the channel index
+                                    UInt16 c = BitConverter.ToUInt16(msg.Data.Skip(6).Take(2).Reverse().ToArray());
+                                    if (c != chanNumber)
+                                    {
+                                        Log.Warning("Got CODEPLUG_READ for channel index {idx} different from current zone {c}!", c, chanNumber);
+                                        return;
+                                    }
+                                    // See if this is a channel alias message
+                                    UInt16 fieldId = BitConverter.ToUInt16(msg.Data.Skip(8).Take(2).Reverse().ToArray());
+                                    if (fieldId == (UInt16)XCMP.CodeplugFieldID.CHANNEL_ALIAS)
+                                    {
+                                        // Parse the alias (we -1 the length because GetString doesn't ignore the null terminator)
+                                        UInt16 aliasLength = BitConverter.ToUInt16(msg.Data.Skip(10).Take(2).Reverse().ToArray());
+                                        string chanAlias = Encoding.ASCII.GetString(msg.Data.Skip(12).Take(aliasLength - 1).ToArray()).Trim();
+                                        if (Status.ChannelName != chanAlias)
+                                        {
+                                            Log.Verbose("Got new zone alias for selected channel: {alias}", chanAlias);
+                                            Status.ChannelName = chanAlias;
+                                            statusUpdated = true;
+                                        }
+                                    }
+                                }
+                                // Otherwise see if this is a zone alias message
+                                else if (blockId2 == (UInt16)XCMP.CodeplugFieldID.ZONE_ALIAS)
+                                {
+                                    // Parse the alias (we -1 the length because GetString doesn't ignore the null terminator)
+                                    UInt16 aliasLength = BitConverter.ToUInt16(msg.Data.Skip(6).Take(2).Reverse().ToArray());
+                                    string zoneAlias = Encoding.ASCII.GetString(msg.Data.Skip(8).Take(aliasLength - 1).ToArray()).Trim();
+                                    if (Status.ZoneName != zoneAlias)
+                                    {
+                                        Log.Verbose("Got new zone alias for selected zone: {alias}", zoneAlias);
+                                        Status.ZoneName = zoneAlias;
+                                        statusUpdated = true;
+                                    }
+                                }
+                                break;
+                            default:
+                                Log.Warning("Unhandled CODEPLUG_READ block ID {id:X}", blockId1);
+                                break;
                         }
                     }
                     break;
-                case Opcode.DISPTXT:
+                // Scan Control
+                case Opcode.SCANCTRL:
                     // Decode
-                    XCMP.DisplayTextMsg dispMsg = new XCMP.DisplayTextMsg(msg);
-                    // Obtain display text from a response or broadcast
-                    if (dispMsg.MsgType == MsgType.RESPONSE || dispMsg.MsgType == MsgType.BROADCAST)
+                    XCMP.ScanControlMsg scanCtrl = new XCMP.ScanControlMsg(msg);
+                    // Handle
+                    if (scanCtrl.MsgType == MsgType.RESPONSE)
                     {
-                        // Get text with whitespace stripped
-                        string text = dispMsg.Text.Replace("\u0000","").Trim();
-                        // Channel Name
-                        if (dispMsg.Region == DisplayRegion.PRIMARY)
-                        {
-                            if (Status.ChannelName != text)
-                            {
-                                Log.Information("Got new channel name: {name}", text);
-                                Status.ChannelName = text;
-                                updated = true;
-                            }
-                        }
-                        // Zone Name
-                        else if (dispMsg.Region == DisplayRegion.SECONDARY)
-                        {
-                            if (Status.ZoneName != text)
-                            {
-                                Log.Information("Got new zone name: {name}", text);
-                                Status.ZoneName = text;
-                                updated = true;
-                            }
-                        }
-                        // Softkeys
-                        else if (dispMsg.Region == DisplayRegion.TERTIARY)
-                        {
-                            
-                        }
-                        else
-                        {
-                            Log.Warning("XCMP: Got unhandled display region {region}", dispMsg.Region);
-                        }
+                        
+                    }
+                    else if (scanCtrl.MsgType == MsgType.BROADCAST)
+                    {
+                        
                     }
                     break;
+                // Default handler for any opcodes
                 default:
                     Log.Warning("Radio.MotoXCMP Unhandled XCMP message opcode {name} ({opcode:X})", Enum.GetName(msg.Opcode), msg.Opcode);
                     break;
             }
-            // Send a status update if needed
-            if (updated)
-                StatusCallback();
+        }
+
+        private void statusListener(CancellationToken ct)
+        {
+            Log.Verbose("Started status listener thread");
+            while (!ct.IsCancellationRequested)
+            {
+                // We only update every 100 ms
+                Thread.Sleep(100);
+                if (statusUpdated)
+                {
+                    StatusCallback();
+                    statusUpdated = false;
+                }
+            }
+            Log.Verbose("Stopped status listener thread");
         }
 
         public override bool ChangeChannel(bool down)
