@@ -8,7 +8,7 @@ const OPUS_FRAME_DURATION_MS = 20;      // matches the frame sample count above
 const MAX_BUFFER_SECONDS = 0.5;         // hard ceiling before the playback ringbuffer starts dropping old audio
 const TARGET_BUFFER_SECONDS = 0.15;     // Desired decoder buffer length, beyond this we try to start mitigating the delay
 const FORCE_TRIM_BUFFER_SECONDS = 0.35; // Buffer length above which we discard buffered audio straight down to the target, even if it isn't silent
-const MAX_DECODE_QUEUE_DEPTH = 10;      // Limit the decoder queue so we don't slowly drift more and more over time
+const MAX_DECODE_QUEUE_DEPTH = 50;      // Limit the decoder queue so we don't slowly drift more and more over time
 
 /** Snapshot of the playback ring buffer's live statistics, as reported by PlaybackProcessor.js */
 interface RingStats {
@@ -59,7 +59,7 @@ export class RadioAudioReceiver {
      * @param sampleRateHz the samplerate for RX audio
      * @param channels the number of audio channels (should always be 1)
      */
-    constructor(private ctx: AudioContext, private radioName: string, codec: AudioCodec, private sampleRateHz: number, channels: number) {
+    constructor(private ctx: AudioContext, private radioName: string, codec: AudioCodec, private sampleRateHz: number, private channels: number) {
         // Create a new audio node for connecting to the rest of the console chain
         this.node = new AudioWorkletNode(ctx, "playback-processor", {
             outputChannelCount: [channels],

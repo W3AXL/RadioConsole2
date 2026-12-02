@@ -241,6 +241,13 @@ var alertStartTimeout = null;
 // Timeout that ends TX after console alert delay
 var alertStopTimeout = null;
 
+// Whether DTMF tones are currently being sent
+var dtmfInProgress = false;
+
+// Storage for mic mute/unmute timeouts, so we can cancel them if needed
+var micUnmuteTimeout: ReturnType<typeof setTimeout> | null = null;
+var micMuteTimeout: ReturnType<typeof setTimeout> | null = null;
+
 // Stuck button timeout
 var stuckButtonTimeout = null;
 
@@ -1181,6 +1188,14 @@ function startPtt(micActive) {
             console.log("Starting PTT on " + radios[selectedRadioIdx].cfg.name);
             pttActive = true;
 
+            // Clear any pending mic mute timeouts
+            if (micMuteTimeout != null) {
+                clearTimeout(micMuteTimeout);
+                micMuteTimeout = null;
+            }
+            // Ensure mic is muted at start of TX
+            muteMic();
+
             // Clear any pending stop TX timeouts
             if (alertStopTimeout)
             {
@@ -1203,6 +1218,7 @@ function startPtt(micActive) {
     } else if (!pttActive && selectedRadioIdx == null) {
         pttActive = true;
         console.log("No radio selected, ignoring PTT");
+        bonk();
     } else if (pttActive && alertTonesInProgress && !alertPttOverride) {
         alertPttOverride = true;
         console.warn("PTT overriding alert tone PTT timeout");
@@ -1217,7 +1233,12 @@ function stopPtt() {
         console.log("PTT released");
         pttActive = false;
         // Mute mic after mute delay
-        setTimeout( muteMic, audio.micMuteDelay );
+        micMuteTimeout = setTimeout(() => {
+            // Clear the mute timeout
+            micMuteTimeout = null;
+            // Mute the mic
+            muteMic();
+        }, audio.micMuteDelay);
         // Send the stop command and stop audio if connected
         if ( selectedRadioIdx != null && radios[selectedRadioIdx].handshakeComplete) {
             audio.inputChain.micCaptureManager?.removeTarget(radios[selectedRadioIdx].cfg.name);
@@ -1385,6 +1406,10 @@ function dialNumber(idx: number, number, digitTime, delayTime) {
         }, 50);
     } else {
         console.debug("Radio is now transmitting, dialing DTMF");
+        // Flag we're doing DTMF
+        dtmfInProgress = true;
+        // Mute the mic
+        muteMic();
         // initial delay before first tone is played
         const startTime = dtmfTiming.initialDelay;
         // Set a timeout for each digit
@@ -1395,9 +1420,12 @@ function dialNumber(idx: number, number, digitTime, delayTime) {
         }
         // Stop PTT after dialing
         setTimeout(() => {
+            // Clear DTMF flag
+            dtmfInProgress = false;
+            // Stop PTT
             stopPtt();
         }, startTime + ((digitTime + delayTime) * number.length));
-        // Re-enable mic and DTMF keypad a little later
+        // Re-enable DTMF keypad a little later
         setTimeout(()=> {
             enableDTMFKeypad(idx, true);
             clearDTMFDialpad(idx);
@@ -1409,17 +1437,27 @@ function startAlert(mode: AlertToneMode) {
     // Bonk if no radio is selected
     if (selectedRadioIdx == null) {
         bonk();
+        return;
     }
-    // Start PTT if we need to, otherwise PTT was overridden
+    // Start PTT if we need to
     if (!pttActive) {
         startPtt(false);
         // Ensure mic doesn't unmute (should be covered by the above false but it gets weird sometimes)
         txUnmuteMic = false;
-    } else {
+    }
+    // if a previous alert tone PTT timeout is still active, clear it
+    else if (alertStopTimeout) {
+        clearTimeout(alertStopTimeout);
+        alertStopTimeout = null;
+    }
+    // Otherwise, a normal PTT is already active so we've overridden it
+    else {
         alertPttOverride = true;
     }
-    // Set flag
+    // Flag that we're now in progress
     alertTonesInProgress = true;
+    // Mute the mic
+    muteMic();
     // Set and start tone gen
     audio.alert.mode = mode;
     // Wait for TX
@@ -1445,6 +1483,10 @@ function sendAlert() {
 }
 
 function stopAlert() {
+    // Do nothing if there aren't any alert tones in progress
+    if (!alertTonesInProgress) {
+        return;
+    }
     // Cancel start timeout if pending
     if (alertStartTimeout != null)
     {
@@ -1460,7 +1502,7 @@ function stopAlert() {
         // Stop the tones
         audio.alert.stop();
         // Re-enable the mic
-        setTimeout(unmuteMic, audio.micUnmuteDelay + 100);
+        unmuteMicAfter(audio.micUnmuteDelay + 100);
         // Only start the 5 second timer if we haven't been overridden
         if (!alertPttOverride) {
             // We wait 5 seconds after the release of the alert button before releasing PTT
@@ -1970,16 +2012,62 @@ function reportRxLatency(): void {
     });
 }
 
+/**
+ * Returns true if either DTMF or alert tones are in progress
+ */
+function tonesInProgress(): boolean {
+    return alertTonesInProgress || dtmfInProgress;
+}
+
+/**
+ * Cancel a pending mic unmute
+ */
+function cancelPendingMicUnmute(): void {
+    if (micUnmuteTimeout != null) {
+        clearTimeout(micUnmuteTimeout);
+        micUnmuteTimeout = null;
+    }
+}
+
+/**
+ * Mute the mic and cancel any pending mic unmutes
+ */
 function muteMic() {
     console.log("Muting mic");
+    // Cancel any pending unmutes
+    cancelPendingMicUnmute();
+    // Mute the mic
     audio.inputChain.volume.gain.value = 0;
 }
 
+/**
+ * Unmute the mic (assuming no tones are in progress)
+ */
 function unmuteMic() {
+    // Never unmute if we're running tones or not actually transmitting
+    if (tonesInProgress() || !pttActive) {
+        console.debug(`Not unmuting mic (${tonesInProgress() ? 'tones in progress' : 'ptt not active'})`);
+        return;
+    }
     console.log("Unmuting mic");
     audio.inputChain.volume.gain.value = 1;
 }
 
+/**
+ * Unmute the mic and cancel any other pending unmutes
+ * @param delayMs the delay in ms to wait before unmuting
+ */
+function unmuteMicAfter(delayMs: number): void {
+    cancelPendingMicUnmute();
+    micUnmuteTimeout = setTimeout(() => {
+        micUnmuteTimeout = null;
+        unmuteMic();
+    }, delayMs);
+}
+
+/**
+ * Restart the mic stream and reconnect to our chain
+ */
 function restartMicStream() {
     console.warn("Restarting mic input stream...");
     // Re-get user media
@@ -2699,7 +2787,7 @@ function handleEnvelope(idx: number, event: MessageEvent): void {
         if (acked == RadioCommandType.START_TX) {
             // Unmute mic if set
             if (txUnmuteMic) {
-                setTimeout(unmuteMic, audio.micUnmuteDelay);
+                unmuteMicAfter(audio.micUnmuteDelay);
                 txUnmuteMic = false;
             }
             // Play sound
