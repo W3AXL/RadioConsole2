@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net;
 using System.Text;
 using System.Threading.Tasks;
+using RadioConsole.Protocol;
 
 namespace daemon
 {
@@ -33,6 +34,14 @@ namespace daemon
         /// List of allowed networks which can connect to the daemon. Defaults to all (0.0.0.0/0)
         /// </summary>
         public List<IPNetwork> AllowedNetworks = new List<IPNetwork> { IPNetwork.Parse("0.0.0.0/0") };
+        /// <summary>
+        /// Whether to periodically report audio buffer latency stats
+        /// </summary>
+        public bool AudioLatencyReports = false;
+        /// <summary>
+        /// Whether to periorically report round trip time stats
+        /// </summary>
+        public bool RttReports = false;
     }
 
     /// <summary>
@@ -79,6 +88,10 @@ namespace daemon
         /// RX audio device for radio (microphone)
         /// </summary>
         public string RxDevice = "";
+        /// <summary>
+        /// Sample rate to open the devices at
+        /// </summary>
+        public int SampleRate = 48000;
     }
 
     public class TextLookupConfig
@@ -109,6 +122,6 @@ namespace daemon
         /// <summary>
         /// Softkey list
         /// </summary>
-        public List<rc2_core.SoftkeyName> Softkeys = new List<rc2_core.SoftkeyName>();
+        public List<String> Softkeys = new List<String>();
     }
 }
