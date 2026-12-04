@@ -14,9 +14,9 @@ importers:
       dayjs:
         specifier: ^1.11.23
         version: 1.11.23
-      electron-builder-squirrel-windows:
-        specifier: 26.8.1
-        version: 26.8.1(dmg-builder@26.8.1)
+      ms:
+        specifier: ^2.1.3
+        version: 2.1.3
       serialport:
         specifier: ^13.0.0
         version: 13.0.0
