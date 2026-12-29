@@ -1,22 +1,24 @@
 {
     "name": "rc2-console",
-    "version": "1.1.1-beta.2",
+    "version": "2.0.0-beta1",
     "description": "RadioConsole2 Client GUI",
     "author": "W3AXL",
     "license": "MIT",
     "main": "main.js",
     "scripts": {
+        "build": "esbuild client.ts --bundle --outfile=dist/client.bundle.js --platform=browser --format=iife --sourcemap",
+        "build:watch": "pnpm build --watch",
+        "typecheck": "tsc --noEmit",
+        "start": "pnpm build && electron .",
         "pack": "electron-builder --dir",
         "dist": "electron-builder",
-        "dist-multi": "electron-builder -wl",
-        "start": "electron ."
+        "dist-multi": "electron-builder -wl"
     },
     "build": {
         "appId": "rc2-console",
         "productName": "RadioConsole2 GUI",
         "copyright": "Copyright © 2023 W3AXL",
         "win": {
-            "publisherName": "W3AXL",
             "target": [
                 "portable"
             ],
@@ -24,7 +26,9 @@
         },
         "linux": {
             "icon": "console-icon-576x576.png",
-            "target": ["AppImage"]
+            "target": [
+                "AppImage"
+            ]
         },
         "portable": {
             "artifactName": "rc2-console.exe"
@@ -37,14 +41,18 @@
     },
     "keywords": [],
     "devDependencies": {
-        "cross-env": "^7.0.3",
-        "electron": "^28.3.3",
-        "electron-builder": "^25.1.8"
+        "cross-env": "^10.1.0",
+        "electron": "^35.7.5",
+        "electron-builder": "^26.8.1",
+        "esbuild": "^0.28.2",
+        "ts-proto": "^2.12.4",
+        "typescript": "^7.0.2"
     },
     "dependencies": {
-        "electron-builder-squirrel-windows": "25.1.8",
-        "serialport": "^13.0.0",
-        "@julusian/midi": "^3.6.1"
+        "@julusian/midi": "^3.6.1",
+        "dayjs": "^1.11.23",
+        "electron-builder-squirrel-windows": "26.8.1",
+        "serialport": "^13.0.0"
     },
     "pnpm": {
         "neverBuiltDependencies": []

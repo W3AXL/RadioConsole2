@@ -9,6 +9,7 @@ using System.Text;
 using System.Threading.Tasks;
 using daemon;
 using rc2_core;
+using RadioConsole.Protocol;
 
 namespace moto_sb9600
 {
@@ -336,11 +337,6 @@ namespace moto_sb9600
         private ConcurrentQueue<QueueMessage> msgQueue = new ConcurrentQueue<QueueMessage>();
 
         /// <summary>
-        /// Queue for delayed messages (messages to send after a specific timeout)
-        /// </summary>
-        private List<DelayedMessage> delayedMessages = new List<DelayedMessage>();
-
-        /// <summary>
         /// Control Head Type
         /// </summary>
         public HeadType ControlHead { get; set; }
@@ -351,13 +347,15 @@ namespace moto_sb9600
         public delegate void Callback();
         public Callback StatusCallback { get; set; }
 
-        private Dictionary<ControlHeads.ButtonName, SoftkeyName> softkeyBindings;
-
         private bool newStatus = false;
 
-        private bool noReset = false;
+        private bool resetOnConnect = true;
 
         private bool useLedsForRx = false;
+
+        private bool invertBusy = false;
+
+        private bool passiveMon = false;
 
         /// <summary>
         /// Reference back to Radio state object for status updates
@@ -768,54 +766,50 @@ namespace moto_sb9600
             }
         }
 
-        /// <summary>
-        /// Class for holding a message which is delayed until a specific time
-        /// </summary>
-        private class DelayedMessage
+        public SB9600(MotoSb9600Config config, MotoSb9600Radio radio)
         {
-            public long ExecTime { get; set; }
-            public SB9600Msg SB9600msg { get; set; }
-            public SBEPMsg SbepMsg { get; set; }
-
-            public DelayedMessage(long execTime, SB9600Msg msg)
-            {
-                ExecTime = execTime;
-                SB9600msg = msg;
-            }
-            public DelayedMessage(long execTime, SBEPMsg msg)
-            {
-                ExecTime = execTime;
-                SbepMsg = msg;
-            }
-        }
-
-        public SB9600(string portName, HeadType controlHead, Dictionary<ControlHeads.ButtonName, SoftkeyName> softkeyBindings, MotoSb9600Radio radio, bool useLedsForRx = false)
-        {
-            Port = new SerialPort(portName);
+            Port = new SerialPort(config.SerialPort);
             Port.BaudRate = 9600;
-            ControlHead = controlHead;
-            this.useLedsForRx = useLedsForRx;
-            this.softkeyBindings = softkeyBindings;
+            Port.WriteTimeout = 1000;
+            Port.ReadTimeout = 1000;
+            ControlHead = config.ControlHeadType;
+            useLedsForRx = config.UseLedsForRx;
+            invertBusy = config.InvertBusy;
+            passiveMon = config.PassiveMonitor;
+            resetOnConnect = config.ResetOnConnect;
             this.radio = radio;
         }
 
-        public void Start(bool noreset)
+        public void Start()
         {
-            noReset = noreset;
             // Check if serial port exists first
-            Log.Verbose("Available serial ports:");
+            /*Log.Verbose("Available serial ports:");
             foreach (var name in SerialPort.GetPortNames())
             {
                 Log.Verbose(name);
             }
-            /*if (!SerialPort.GetPortNames().Contains(Port.PortName))
+            if (!SerialPort.GetPortNames().Contains(Port.PortName))
             {
                 throw new Exception("Specified serial port does not exist!");
             }*/
+            // Print config
+            Log.Debug("SB9600 Configuration:");
+            Log.Debug("    Port: {0}", Port.PortName);
+            Log.Debug("    Control Head: {0}", Enum.GetName(ControlHead));
+            Log.Debug("    Reset on Connect: {0}", resetOnConnect);
+            Log.Debug("    Use LED Status for RX Indication: {0}", useLedsForRx);
+            Log.Debug("    Invert BUSY: {0}", invertBusy);
+            Log.Debug("    Passive Monitor: {0}", passiveMon);
+            // Start the loop
             Log.Debug("Starting SB9600 service on serial port {SerialPortName}", Port.PortName);
             ts = new CancellationTokenSource();
             ct = ts.Token;
-            Task.Factory.StartNew(serialLoop, ct);
+            Task.Factory.StartNew(serialLoop, ct, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)
+                .ContinueWith(t =>
+                {
+                    Log.Error(t.Exception.GetBaseException(), "SB9600 service failed");
+                    radio.Stop();
+                }, TaskContinuationOptions.OnlyOnFaulted);
             Log.Verbose("Started!");
         }
 
@@ -844,7 +838,12 @@ namespace moto_sb9600
         /// <param name="busy"></param>
         private void setBusy(bool busy)
         {
-            Port.DtrEnable = busy;
+            if (passiveMon)
+            {
+                Log.Warning("SB9600 passive monitor enabled, ignoring BUSY command");
+                return;
+            }
+            Port.DtrEnable = invertBusy ? !busy : busy;
         }
 
         /// <summary>
@@ -853,24 +852,55 @@ namespace moto_sb9600
         /// <returns></returns>
         private bool getBusy()
         {
-            return Port.CtsHolding;
+            return invertBusy ? !Port.CtsHolding : Port.CtsHolding;
         }
 
         private bool Reset()
         {
+            if (passiveMon)
+            {
+                Log.Warning("SB9600 passive monitor enabled, ignoring reset command");
+                return false;
+            }
             SB9600Msg msg = new SB9600Msg((byte)SB9600Addresses.BROADCAST, [0x00, 0x01], 0x08);
             return sendSb9600(msg);
         }
 
+        /// <summary>
+        /// Waits for the give function to resolve to true, or until the timeout is reached
+        /// </summary>
+        /// <param name="condition">the function to probe for boolean condition</param>
+        /// <param name="timeoutMs">timeout before returning in ms</param>
+        /// <param name="pollMs">time to wait between polls</param>
+        /// <returns>result</returns>
+        private static bool waitForTrueTimeout(Func<bool> condition, int timeoutMs, int pollMs = 2)
+        {
+            DateTime start = DateTime.UtcNow;
+            while (!condition())
+            {
+                if ((DateTime.UtcNow - start).TotalMilliseconds > timeoutMs)
+                    return false;
+                Thread.Sleep(pollMs);
+            }
+            return true;
+        }
+
         private bool sendSb9600(SB9600Msg msg, int attempts = 3)
         {
-            // Wait for busy to drop
-            while (getBusy())
+            if (passiveMon)
             {
-                Log.Debug("Waiting for BUSY to drop");
+                Log.Warning("SB9600 passive monitor enabled, ignoring send command");
+                return false;
+            }
+            // Wait for busy to drop
+            if (!waitForTrueTimeout(() => !getBusy(), timeoutMs: 2000))
+            {
+                Log.Error("Timed out waiting for BUSY to drop before sending SB9600 message {msg}", msg.Encode());
+                return false;
             }
             // Grab busy
             setBusy(true);
+            Log.Verbose("SB9600 BUSY: {0}", "ASSERTED");
             // Encode
             byte[] data = msg.Encode();
             // flag for successful send
@@ -879,12 +909,17 @@ namespace moto_sb9600
             {
                 // flush the buffers
                 Port.DiscardInBuffer();
+                Port.DiscardOutBuffer();
                 // Send the msg
                 Port.Write(data, 0, data.Length);
-                Port.DiscardOutBuffer();
                 attempts--;
                 // Wait for RX bytes to come back
-                while (Port.BytesToRead < data.Length) { Thread.Sleep(1); }
+                if (!waitForTrueTimeout(() => Port.BytesToRead >= data.Length, timeoutMs: 500, pollMs: 1))
+                {
+                    Log.Error("Timed out waiting for SB9600 echo of {sent}. ({Attempts} attempts left)", data, attempts);
+                    sent = false;
+                    continue;
+                }
                 // Verify sent
                 byte[] rx = new byte[data.Length];
                 Port.Read(rx, 0, rx.Length);
@@ -903,6 +938,7 @@ namespace moto_sb9600
             Port.DiscardInBuffer();
             Port.DiscardOutBuffer();
             setBusy(false);
+            Log.Verbose("SB9600 BUSY: {0}", "CLEARED");
             return sent;
         }
 
@@ -1490,47 +1526,61 @@ namespace moto_sb9600
                                 }
 
                                 // See if this button is present in our button bindings
-                                if (softkeyBindings.ContainsKey(btnName))
+                                if (radio.softkeyBindings.ContainsKey(btnName))
                                 {
                                     // Get the softkey name from our mapping list
-                                    SoftkeyName mappedKeyName = softkeyBindings[btnName];
+                                    SoftkeyName mappedKeyName = radio.softkeyBindings[btnName];
                                     // Find the softkey in the radio's softkey list and update its state accordingly
                                     if (radio.Status.Softkeys.Any(c => c.Name == mappedKeyName))
                                     {
                                         foreach ( Softkey softkey in radio.Status.Softkeys.Where(k => k.Name == mappedKeyName))
                                         {
                                             if (indicator.State == ControlHeads.IndicatorStates.ON)
-                                                softkey.State = SoftkeyState.On;
+                                                softkey.State = SoftkeyState.SoftkeyOn;
                                             else if (indicator.State == ControlHeads.IndicatorStates.FLASHING_1 || indicator.State == ControlHeads.IndicatorStates.FLASHING_2)
-                                                softkey.State = SoftkeyState.Flashing;
+                                                softkey.State = SoftkeyState.SoftkeyFlashing;
                                             else
-                                                softkey.State = SoftkeyState.Off;
+                                                softkey.State = SoftkeyState.SoftkeyOff;
                                         }
                                     }
                                     // Update non-softkey radio states (SCAN, MON, etc) based on softkey name
                                     switch (mappedKeyName)
                                     {
                                         // Scan softkey maps to scan state
-                                        case SoftkeyName.SCAN:
+                                        case SoftkeyName.SoftkeyScan:
                                             Log.Debug("Got new scan state from indicator {ind}", indicator.Name);
                                             if (indicator.State == ControlHeads.IndicatorStates.ON)
                                                 radio.Status.ScanState = ScanState.Scanning;
                                             else if (indicator.State == ControlHeads.IndicatorStates.OFF)
                                                 radio.Status.ScanState = ScanState.NotScanning;
                                             break;
-                                        case SoftkeyName.LPWR:
+                                        case SoftkeyName.SoftkeyLpwr:
                                             Log.Debug("Got new low power state from indicator {ind}", indicator.Name);
                                             if (indicator.State == ControlHeads.IndicatorStates.ON)
                                                 radio.Status.PowerState = PowerState.LowPower;
                                             else if (indicator.State == ControlHeads.IndicatorStates.OFF)
                                                 radio.Status.PowerState = PowerState.HighPower;
                                             break;
-                                        case SoftkeyName.DIR:
+                                        case SoftkeyName.SoftkeyDir:
                                             Log.Debug("Got new direct state from indicator {ind}", indicator.Name);
                                             if (indicator.State == ControlHeads.IndicatorStates.ON)
                                                 radio.Status.Direct = true;
                                             else
                                                 radio.Status.Direct = false;
+                                            break;
+                                        case SoftkeyName.SoftkeySec:
+                                            Log.Debug("Got new secure state from indicator {ind}", indicator.Name);
+                                            if (indicator.State == ControlHeads.IndicatorStates.ON)
+                                                radio.Status.Secure = true;
+                                            else
+                                                radio.Status.Secure = false;
+                                            break;
+                                        case SoftkeyName.SoftkeyMon:
+                                            Log.Debug("Got new monitor state from indicator {ind}", indicator.Name);
+                                            if (indicator.State == ControlHeads.IndicatorStates.ON)
+                                                radio.Status.Monitor = true;
+                                            else
+                                                radio.Status.Monitor = false;
                                             break;
                                     }
                                 }
@@ -1622,13 +1672,50 @@ namespace moto_sb9600
             Log.Verbose("Port opened");
 
             // If we have an initial BUSY on startup, wait for that to clear and then flush the buffer
-            while (getBusy() && !token.IsCancellationRequested) { }
+            Log.Verbose("Waiting for BUSY to clear...");
+            DateTime waitStart = DateTime.UtcNow;
+            while (getBusy() && !token.IsCancellationRequested)
+            {
+                if ((DateTime.UtcNow - waitStart).TotalMilliseconds > 5000)
+                {
+                    Log.Error("Timed out waiting for BUSY to clear on startup - check radio connections!");
+                    radio.Stop();
+                    return;
+                }
+                Thread.Sleep(2);
+            }
+
+            // Clear buffers
+            Log.Verbose("Clearing serial buffers...");
             Port.DiscardInBuffer();
             Port.DiscardOutBuffer();
-            Log.Verbose("Buffers cleared");
+
+            // Test BUSY
+            if (!passiveMon)
+            {
+                Log.Verbose("Testing BUSY...");
+                setBusy(true);
+                bool test = getBusy();
+                if (!test)
+                {
+                    Log.Error($"SB9600 assert BUSY failed! Ensure radio connection is correct.");
+                    radio.Stop();
+                    return;
+                }
+                setBusy(false);
+                test = getBusy();
+                if (test)
+                {
+                    Log.Error($"SB9600 clear BUSY failed! Ensure radio connection is correct.");
+                    radio.Stop();
+                    return;
+                }
+            }
+            else
+                Log.Warning("SB9600 configured for passive monitoring, radio control will not work!");
 
             // Reset the radio
-            if (!noReset)
+            if (resetOnConnect && !passiveMon)
             {
                 Log.Debug("Resetting radio");
                 if (!Reset())
@@ -1642,11 +1729,22 @@ namespace moto_sb9600
             // Rolling 5-byte SB9600 message buffer
             List<byte> sb9600Buffer = new List<byte>();
 
+            // Status flag vars for verbose logging
+            bool busy = false;
+
             Log.Debug("SB9600 service running");
-            while (!token.IsCancellationRequested)
+            while (!token.IsCancellationRequested && Port.IsOpen)
             {
                 try
                 {
+                    // Check busy for status print
+                    if (getBusy() != busy)
+                    {
+                        bool newBusy = getBusy();
+                        Log.Verbose("SB9600 BUSY: {0}", newBusy ? "ASSERTED": "CLEARED");
+                        busy = newBusy;
+                    }
+
                     // First, check if we've entered SBEP mode
                     if (inSbep)
                     {
@@ -1670,9 +1768,9 @@ namespace moto_sb9600
                         // Decode the SBEP size
                         int sbepLength = SBEPMsg.CalcLength(sbepHeader.ToArray());
                         // Wait for the expected amount of additional bytes before we try and process
-                        while (Port.BytesToRead < (sbepLength - 4))
+                        if (!waitForTrueTimeout(() => Port.BytesToRead >= (sbepLength - 4), timeoutMs: 1000))
                         {
-                            Thread.Sleep(2);
+                            throw new Exception("Timed out waiting for SBEP message body");
                         }
                         // Create a buffer for the entire SBEP message and copy the read bytes to it
                         byte[] sbepMsg = new byte[sbepLength];
@@ -1694,16 +1792,20 @@ namespace moto_sb9600
                         {
                             Log.Verbose("Got at least 5 bytes for an SB9600, trying to parse");
                             // Get 5 bytes into our buffer so we can process them
-                            while (sb9600Buffer.Count < 5)
+                            while (sb9600Buffer.Count < 5 && Port.BytesToRead > 0)
                             {
                                 byte newByte = (byte)Port.ReadByte();
                                 // Ignore a trailing 0x50 ACK from previous SBEP message
                                 if (sb9600Buffer.Count == 0 && newByte == 0x50)
                                 {
                                     Log.Debug("Skipping 0x50 ACK byte from previous SBEP message sequence");
+                                    continue;
                                 }
                                 sb9600Buffer.Add(newByte);
                             }
+                            // If we skipped above, wait for more bytes
+                            if (sb9600Buffer.Count < 5)
+                                break;
                             // Process the message
                             if (!processSB9600(sb9600Buffer.ToArray()))
                             {
@@ -1716,7 +1818,7 @@ namespace moto_sb9600
 
                     // Transmit next
                     // Send a message from the queue if we're not waiting on RX and not busy
-                    if (!getBusy() && !inSbep)
+                    if (!getBusy() && !inSbep && !passiveMon)
                     {
                         // Try and get a message and send it
                         QueueMessage msg = null;
@@ -1727,19 +1829,6 @@ namespace moto_sb9600
                             {
                                 Log.Debug("Got SB9600 message from queue: {msg}", msg.sb9600msg.Data);
                                 sendSb9600(msg.sb9600msg);
-                            }
-                        }
-
-                        // Check for any delayed commands that need to be sent
-                        long curTimeMs = DateTime.Now.Ticks / TimeSpan.TicksPerMillisecond;
-                        foreach (DelayedMessage delMsg in delayedMessages)
-                        {
-                            if (curTimeMs > delMsg.ExecTime)
-                            {
-                                if (delMsg.SB9600msg != null)
-                                {
-                                    sendSb9600(delMsg.SB9600msg);
-                                }
                             }
                         }
                     }
@@ -1773,10 +1862,10 @@ namespace moto_sb9600
         private byte getButtonCodeFromSoftkeyBinding(SoftkeyName name)
         {
             // Identify button name based on softkey name & mapping
-            if (softkeyBindings.ContainsValue(name))
+            if (radio.softkeyBindings.ContainsValue(name))
             {
                 // Get button name from softkey
-                ControlHeads.ButtonName buttonName = softkeyBindings.First(mapping => mapping.Value == name).Key;
+                ControlHeads.ButtonName buttonName = radio.softkeyBindings.First(mapping => mapping.Value == name).Key;
                 // Get button code from button name based on head type
                 switch (ControlHead)
                 {
@@ -1850,7 +1939,7 @@ namespace moto_sb9600
                     break;
                 case HeadType.M3:
                     // M3 channel up/down is defined by programming, so we first idenfity the softkey name and then find it in the mapping list
-                    SoftkeyName name = down ? SoftkeyName.CHDN : SoftkeyName.CHUP;
+                    SoftkeyName name = down ? SoftkeyName.SoftkeyChdn : SoftkeyName.SoftkeyChup;
                     ToggleButton(getButtonCodeFromSoftkeyBinding(name));
                     break;
                 default:

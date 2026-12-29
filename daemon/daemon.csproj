@@ -12,27 +12,30 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Concentus" Version="1.1.7" />
-    <PackageReference Include="NAudio" Version="2.2.1" />
-    <PackageReference Include="newtonsoft.json" Version="13.0.3" />
-    <PackageReference Include="Serilog" Version="3.1.2-dev-02097" />
-    <PackageReference Include="Serilog.Sinks.Console" Version="5.0.1" />
-    <PackageReference Include="serilog.sinks.file" Version="5.0.0" />
-    <PackageReference Include="SIPSorcery" Version="6.1.1-pre" />
-    <PackageReference Include="SIPSorcery.websocketsharp" Version="0.0.1" />
-    <PackageReference Include="SIPSorceryMedia" Version="4.0.67-pre" />
-    <PackageReference Include="SIPSorceryMedia.FFmpeg" Version="1.2.1" />
-    <PackageReference Include="SIPSorceryMedia.SDL2" Version="1.2.0" />
-    <PackageReference Include="System.CommandLine" Version="2.0.0-beta4.22272.1" />
-    <PackageReference Include="System.IO.Ports" Version="8.0.0" />
-    <PackageReference Include="Tomlyn" Version="0.17.0" />
+    <PackageReference Include="Serilog" Version="4.4.1-dev-02453" />
+    <PackageReference Include="Serilog.Sinks.Console" Version="6.1.1" />
+    <PackageReference Include="serilog.sinks.file" Version="7.0.0" />
+    <PackageReference Include="System.CommandLine" Version="2.0.2" />
+    <PackageReference Include="System.IO.Ports" Version="10.0.2" />
     <PackageReference Include="YamlDotNet" Version="16.3.0" />
+  </ItemGroup>
+
+  <!-- RTAudio Native Binaries -->
+  <ItemGroup>
+    <None Include="native/rtaudio-win-x64/rtaudio.dll" Condition="'$(RuntimeIdentifier)' == 'win-x64'" CopyToOutputDirectory="PreserveNewest" Link="rtaudio.dll" />
+    <None Include="native/librtaudio-linux-x64/librtaudio.so" Condition="'$(RuntimeIdentifier)' == 'linux-x64'" CopyToOutputDirectory="PreserveNewest" Link="librtaudio.so" />
+    <None Include="native/librtaudio-osx/librtaudio.dylib" Condition="'$(RuntimeIdentifier)' == 'osx-x64'" CopyToOutputDirectory="PreserveNewest" Link="librtaudio.dylib" />
+    <ProjectReference Include="rc2-core/rc2-core.csproj" />
   </ItemGroup>
 
   <ItemGroup>
     <None Update="config.example.toml">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="rc2-core/**" />
   </ItemGroup>
 
 </Project>

@@ -1,5 +1,4 @@
 using daemon;
-using FFmpeg.AutoGen;
 using rc2_core;
 using Serilog;
 using System;
@@ -8,13 +7,13 @@ using System.Linq;
 using System.Net;
 using System.Text;
 using System.Threading.Tasks;
-using SIPSorceryMedia.Abstractions;
 using xcmp;
 using xcmp.connection;
 using System.ComponentModel.DataAnnotations;
 using System.Collections.Concurrent;
 using System.Drawing;
-using MathNet.Numerics;
+
+using RadioConsole.Protocol;
 
 namespace moto_xcmp
 {
@@ -83,22 +82,18 @@ namespace moto_xcmp
         /// <param name="rxOnly"></param>
         /// <param name="listenAddress"></param>
         /// <param name="listenPort"></param>
-        /// <param name="xcmpConn"></param>
-        /// <param name="txAudioCallback"></param>
-        /// <param name="txAudioSampleRate"></param>
-        /// <param name="rtcFormatCallback"></param>
-        /// <param name="softkeys"></param>
-        /// <param name="zoneLookups"></param>
-        /// <param name="chanLookups"></param>
         public MotoXcmpRadio(
             string name, string desc, bool rxOnly,
-            IPAddress listenAddress, int listenPort,
+            IPAddress listenAddress, int listenPort, List<IPNetwork> allowedNetworks,
             XCMPBaseConnection xcmpConn,
-            Action<short[]> txAudioCallback, int txAudioSampleRate, Action<AudioFormat> rtcFormatCallback,
-            List<rc2_core.SoftkeyName> softkeys,
-            List<rc2_core.TextLookup> zoneLookups = null, List<rc2_core.TextLookup> chanLookups = null
-            ) : base(name, desc, rxOnly, listenAddress, listenPort, softkeys, zoneLookups, chanLookups, txAudioCallback, txAudioSampleRate, rtcFormatCallback)
+            int txAudioSampleRate,
+            List<SoftkeyName> consoleSoftkeys,
+            List<TextLookup> zoneLookups = null, List<TextLookup> chanLookups = null,
+            bool reportLatency = false, bool reportRtt = false
+            ) : base(name, desc, rxOnly, listenAddress, listenPort, allowedNetworks, consoleSoftkeys, zoneLookups, chanLookups, txAudioSampleRate, reportLatency, reportRtt)
         {
+            // Parse the softkey dict
+            // TODO
             // Init XCMP connection
             xcmp = new XCMP(xcmpConn);
             // Bind receive event
@@ -270,7 +265,7 @@ namespace moto_xcmp
                 Thread.Sleep(100);
                 if (statusUpdated)
                 {
-                    StatusCallback();
+                    RadioStatusCallback();
                     statusUpdated = false;
                 }
             }
@@ -290,13 +285,13 @@ namespace moto_xcmp
                 return xcmp.Dekey().GetAwaiter().GetResult();
         }
 
-        public override bool PressButton(rc2_core.SoftkeyName name)
+        public override bool PressButton(SoftkeyName name)
         {
             // TODO
             return false;
         }
 
-        public override bool ReleaseButton(rc2_core.SoftkeyName name)
+        public override bool ReleaseButton(SoftkeyName name)
         {
             // TODO
             return false;
